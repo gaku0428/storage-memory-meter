@@ -171,50 +171,56 @@ final class Meter: NSObject {
         statusItem.button?.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
     }
 
+    /// 文字列ごとの上下補正量のキャッシュ（実測は初回だけでよい）
+    private static var shiftCache: [String: CGFloat] = [:]
+
     /// メニューバーを2段組み（小さいラベル＋数値）で描く。
-    /// 文字レイアウト任せだと行の高さの扱いで上下がずれるので、
-    /// テンプレート画像として自前で描画し、上下位置をピクセルで決める。
+    ///
+    /// 上下位置は「文字の設計上の高さ」ではなく **実際に描いたインクの範囲を測って**決める。
+    /// 丸い字（S・3・0 など）は見た目を揃えるため基準線を微妙に超えて描かれるので、
+    /// 設計値で中央に置くと約0.6pt下に沈んで見える（実測で確認済み）。
     private func setBar(_ label: String, _ value: String) {
         guard let button = statusItem.button else { return }
 
         let barHeight = NSStatusBar.system.thickness      // 通常22pt
-        let labelFont = NSFont.systemFont(ofSize: 8, weight: .semibold)
-        let valueFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
-
-        // ラベルと数値の左端を揃える（中央揃えだと文字数の差で左端がずれる）
-        let leftAlign = NSMutableParagraphStyle()
-        leftAlign.alignment = .left
+        let labelFont = NSFont.systemFont(ofSize: 7, weight: .semibold)
+        let valueFont = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .medium)
+        let gap: CGFloat = 1.5                           // ラベルと数値のすき間
 
         // テンプレート画像はアルファで濃淡を表現する（ラベルを薄く見せる）
         let labelAttrs: [NSAttributedString.Key: Any] = [
             .font: labelFont,
-            .foregroundColor: NSColor.black.withAlphaComponent(0.55),
-            .paragraphStyle: leftAlign
+            .foregroundColor: NSColor.black.withAlphaComponent(0.55)
         ]
         let valueAttrs: [NSAttributedString.Key: Any] = [
             .font: valueFont,
-            .foregroundColor: NSColor.black,
-            .paragraphStyle: leftAlign
+            .foregroundColor: NSColor.black
         ]
 
-        let labelSize = (label as NSString).size(withAttributes: labelAttrs)
-        let valueSize = (value as NSString).size(withAttributes: valueAttrs)
+        let labelWidth = (label as NSString).size(withAttributes: labelAttrs).width
+        let valueWidth = (value as NSString).size(withAttributes: valueAttrs).width
         let leftInset: CGFloat = 1
-        let width = ceil(max(labelSize.width, valueSize.width)) + leftInset + 3
+        let width = ceil(max(labelWidth, valueWidth)) + leftInset + 3
 
-        // 上下の余白を均等に配分する
-        let labelH = ceil(labelSize.height)
-        let valueH = ceil(valueSize.height)
-        let padding = max(0, (barHeight - labelH - valueH) / 2)
+        // 2段を cap height（Aの上端〜ベースライン）で積んだときの上端
+        let blockTop = (barHeight - (labelFont.capHeight + gap + valueFont.capHeight)) / 2
 
-        let image = NSImage(size: NSSize(width: width, height: barHeight),
-                            flipped: true) { _ in
+        // shift だけ下げた位置に2段を描く
+        func paint(shift: CGFloat) {
+            let top = blockTop + shift
             (label as NSString).draw(
-                in: NSRect(x: leftInset, y: padding, width: width - leftInset, height: labelH),
+                at: NSPoint(x: leftInset, y: top - labelFont.ascender + labelFont.capHeight),
                 withAttributes: labelAttrs)
             (value as NSString).draw(
-                in: NSRect(x: leftInset, y: padding + labelH, width: width - leftInset, height: valueH),
+                at: NSPoint(x: leftInset, y: top + labelFont.capHeight + gap - valueFont.ascender + valueFont.capHeight),
                 withAttributes: valueAttrs)
+        }
+
+        let shift = Meter.centeringShift(key: "\(label)|\(value)",
+                                         width: width, barHeight: barHeight, paint: paint)
+
+        let image = NSImage(size: NSSize(width: width, height: barHeight), flipped: true) { _ in
+            paint(shift: shift)
             return true
         }
         image.isTemplate = true   // ライト／ダークに自動追従
@@ -222,6 +228,51 @@ final class Meter: NSObject {
         button.image = image
         button.imagePosition = .imageOnly
         button.title = ""
+    }
+
+    /// 一度そのまま描いてインクの上下端をピクセル走査し、中央に来るための補正量を返す。
+    /// 補正量は文字列によって変わる（"73%" と "547GB" で異なる）ため固定値にはできない。
+    private static func centeringShift(key: String, width: CGFloat, barHeight: CGFloat,
+                                       paint: @escaping (CGFloat) -> Void) -> CGFloat {
+        if let cached = shiftCache[key] { return cached }
+
+        let probeScale: CGFloat = 4      // 0.25pt刻みで測れれば十分
+        let probe = NSImage(size: NSSize(width: width * probeScale, height: barHeight * probeScale),
+                            flipped: true) { rect in
+            NSColor.white.setFill()
+            rect.fill()
+            NSGraphicsContext.current?.saveGraphicsState()
+            let transform = NSAffineTransform()
+            transform.scale(by: probeScale)
+            transform.concat()
+            paint(0)
+            NSGraphicsContext.current?.restoreGraphicsState()
+            return true
+        }
+
+        guard let tiff = probe.tiffRepresentation,
+              let rep = NSBitmapImageRep(data: tiff) else { return 0 }
+
+        var inkTop = rep.pixelsHigh
+        var inkBottom = -1
+        for y in 0..<rep.pixelsHigh {
+            for x in 0..<rep.pixelsWide {
+                guard let color = rep.colorAt(x: x, y: y) else { continue }
+                if color.brightnessComponent < 0.75 {   // 白背景より暗い＝インクあり
+                    if y < inkTop { inkTop = y }
+                    if y > inkBottom { inkBottom = y }
+                    break
+                }
+            }
+        }
+        guard inkBottom >= inkTop else { return 0 }
+
+        let topMargin = CGFloat(inkTop) / probeScale
+        let bottomMargin = barHeight - CGFloat(inkBottom + 1) / probeScale
+        let shift = (bottomMargin - topMargin) / 2
+
+        shiftCache[key] = shift
+        return shift
     }
 
     @objc func toggleMode() {
