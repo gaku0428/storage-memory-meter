@@ -1,0 +1,5 @@
+# ビルド生成物
+*.app/
+AppIcon.iconset/
+AppIcon.icns
+.DS_Store
